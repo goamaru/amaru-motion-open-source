@@ -1,18 +1,26 @@
 "use client";
 
 import { useMemo, type MouseEvent } from "react";
-import { sanitizeEmailHtmlForDisplay } from "@/lib/email-html";
+import {
+  sanitizeEmailHtmlForDisplay,
+  type EmailDisplayAttachment,
+} from "@/lib/email-html";
 
 export interface EmailBodyProps {
   /** The raw message body — sender HTML or plain text. */
   body: string;
+  messageId: string;
+  attachments: EmailDisplayAttachment[];
   /** Return `false` after handling a link inside Motion (calendar invites and email addresses). */
   onLinkClick?: (href: string) => boolean | void;
 }
 
 /** Sender HTML rendered inside Motion after a strict DOMPurify allowlist pass. */
-export function EmailBody({ body, onLinkClick }: EmailBodyProps) {
-  const html = useMemo(() => sanitizeEmailHtmlForDisplay(body), [body]);
+export function EmailBody({ body, messageId, attachments, onLinkClick }: EmailBodyProps) {
+  const html = useMemo(
+    () => sanitizeEmailHtmlForDisplay(body, { messageId, attachments }),
+    [attachments, body, messageId]
+  );
 
   if (!html) return null;
 

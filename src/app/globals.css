@@ -877,15 +877,35 @@
 .read-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .read-subject { padding: 0 var(--pad) 14px; font-size: 19px; font-weight: 500; letter-spacing: -0.02em; color: var(--t1); border-bottom: 0.5px solid var(--line); }
 .read-time { padding: 14px var(--pad) 0; font-size: 10.5px; color: var(--t4); font-family: var(--font-mono); }
-.read-body { flex: 1; overflow-y: auto; padding: 16px var(--pad) 24px; font-family: var(--font-serif); font-size: 17px; line-height: 1.78; color: rgba(255,255,255,0.82); white-space: pre-line; }
+.read-body {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  padding: 16px var(--pad) 24px;
+  font-family: var(--font-serif);
+  font-size: 17px;
+  line-height: 1.78;
+  color: rgba(255,255,255,0.82);
+  white-space: pre-line;
+}
 .read-body p { margin: 0 0 14px; }
 
 /* The reading room itself: sanitized sender HTML with email-friendly structure.
    `white-space: normal` overrides .read-body's pre-line behavior. */
-.read-html { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
+.read-html {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .read-html p { margin: 0 0 14px; }
 .read-html p:last-child { margin-bottom: 0; }
-.read-html pre { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.read-html pre {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .read-html img { max-width: 100%; height: auto; border-radius: var(--rad-sm); }
 .read-html table { width: 100%; max-width: 100%; border-collapse: collapse; }
 .read-html td, .read-html th { padding: 4px 6px; vertical-align: top; }
