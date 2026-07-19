@@ -123,6 +123,17 @@ const DISPLAY_LAYOUT_ATTRIBUTES = [
   "width",
 ] as const;
 
+export interface EmailDisplayAttachment {
+  attachmentId: string;
+  mimeType: string;
+  contentId?: string;
+}
+
+export interface EmailDisplayOptions {
+  messageId: string;
+  attachments: EmailDisplayAttachment[];
+}
+
 function stripCommonEmailAttributes(element: HTMLElement | HTMLBodyElement): void {
   EMAIL_PRESENTATION_ATTRIBUTES.forEach((attribute) => {
     element.removeAttribute(attribute);
@@ -150,16 +161,44 @@ function normalizeEmailDisplaySource(value: string): string {
   return /<\/?[a-z][\s\S]*>/i.test(trimmed) ? value : plainTextToHtml(value);
 }
 
-/**
- * Sanitized sender HTML, for the places that genuinely want HTML.
- *
- * This is *not* the reading view any more: the Ledger design renders every email
- * as serif paragraphs on obsidian (see `emailBodyToParagraphs` in
- * email-body-to-paragraphs.ts), so the old white-background iframe is gone. The
- * remaining consumer is the print / Save-PDF document, where the sender's markup
- * is what you actually want on paper.
- */
-export function sanitizeEmailHtmlForDisplay(html: string): string {
+function normalizeCid(value: string): string {
+  let decoded = value;
+  try {
+    decoded = decodeURIComponent(value);
+  } catch {
+    // Malformed percent escapes should leave an image unresolved, not crash the email pane.
+  }
+  decoded = decoded.trim();
+  return decoded.replace(/^<+/, "").replace(/>+$/, "");
+}
+
+function resolveInlineImages(doc: Document, options: EmailDisplayOptions | undefined): void {
+  if (!options) return;
+
+  const attachmentsByCid = new Map(
+    options.attachments.flatMap((attachment) => {
+      const contentId = attachment.contentId?.trim();
+      return contentId ? [[normalizeCid(contentId).toLowerCase(), attachment] as const] : [];
+    })
+  );
+
+  doc.querySelectorAll<HTMLImageElement>('img[src^="cid:" i]').forEach((image) => {
+    const source = image.getAttribute("src") ?? "";
+    const attachment = attachmentsByCid.get(normalizeCid(source.slice(4)).toLowerCase());
+    if (!attachment) return;
+
+    image.setAttribute(
+      "src",
+      `/api/email/${encodeURIComponent(options.messageId)}/attachments/${encodeURIComponent(attachment.attachmentId)}?inline=1&mimeType=${encodeURIComponent(attachment.mimeType)}`
+    );
+  });
+}
+
+/** Sanitized sender HTML for the in-app reading view and print / Save-PDF output. */
+export function sanitizeEmailHtmlForDisplay(
+  html: string,
+  options?: EmailDisplayOptions
+): string {
   if (typeof window === "undefined") return "";
 
   const sanitized = DOMPurify.sanitize(normalizeEmailDisplaySource(html), {
@@ -176,6 +215,7 @@ export function sanitizeEmailHtmlForDisplay(html: string): string {
   });
 
   stripCommonEmailAttributes(parsed.body);
+  resolveInlineImages(parsed, options);
   normalizeLinks(parsed, true);
   return parsed.body.innerHTML;
 }

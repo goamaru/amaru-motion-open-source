@@ -13,7 +13,9 @@ import {
   RefreshCw,
   Search,
   Send,
+  Square,
   Star,
+  Trash2,
   X,
 } from "lucide-react";
 import { FirefliesActionDialog } from "@/components/workbench/fireflies-action-dialog";
@@ -61,6 +63,14 @@ export interface EmailListPaneProps {
   messages: EmailListPaneRow[];
   selectedId: string | null;
   onSelect: (id: string) => void;
+  selectionEnabled: boolean;
+  selectedIds: string[];
+  allVisibleSelected: boolean;
+  onToggleSelected: (id: string) => void;
+  onToggleSelectAll: () => void;
+  onClearSelection: () => void;
+  onBulkTrash: () => void;
+  bulkActionLoading: boolean;
   onRowHover: (id: string) => void;
   registerRowRef: (id: string, node: HTMLDivElement | null) => void;
   registerScrollContainer: (node: HTMLDivElement | null) => void;
@@ -298,6 +308,61 @@ export function EmailListPane(props: EmailListPaneProps) {
         )}
       </form>
 
+      {props.selectionEnabled && props.messages.length > 0 && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            margin: "0 var(--pad) 10px",
+            minHeight: 30,
+          }}
+        >
+          <button
+            type="button"
+            className="act-btn"
+            aria-label={props.allVisibleSelected ? "Deselect all visible emails" : "Select all visible emails"}
+            title={props.allVisibleSelected ? "Deselect all visible emails" : "Select all visible emails"}
+            onClick={props.onToggleSelectAll}
+            disabled={props.bulkActionLoading}
+          >
+            {props.allVisibleSelected ? <CheckSquare size={13} /> : <Square size={13} />}
+            {props.selectedIds.length > 0 ? `${props.selectedIds.length} selected` : "Select all"}
+          </button>
+          {props.selectedIds.length > 0 && (
+            <>
+              <button
+                type="button"
+                className="act-btn"
+                onClick={props.onBulkTrash}
+                disabled={props.bulkActionLoading}
+                aria-label={`Move ${props.selectedIds.length} selected email${props.selectedIds.length === 1 ? "" : "s"} to Trash`}
+                title="Move selected conversations to Trash"
+                style={{ color: "var(--red)" }}
+              >
+                {props.bulkActionLoading ? (
+                  <RefreshCw size={13} className="animate-spin" />
+                ) : (
+                  <Trash2 size={13} />
+                )}
+                {props.bulkActionLoading ? "Moving…" : "Trash"}
+              </button>
+              <button
+                type="button"
+                className="rt-ico"
+                onClick={props.onClearSelection}
+                disabled={props.bulkActionLoading}
+                aria-label="Clear email selection"
+                title="Clear selection"
+                style={{ width: 28, height: 28 }}
+              >
+                <X size={13} />
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       {props.outboxItems.length > 0 && (
         <div
           style={{
@@ -502,7 +567,8 @@ export function EmailListPane(props: EmailListPaneProps) {
         ) : (
           <>
             {props.messages.map((m) => {
-              const isSelected = props.selectedId === m.id;
+              const isOpen = props.selectedId === m.id;
+              const isBulkSelected = props.selectedIds.includes(m.id);
               const isPending = m.taskState === "pending";
               const isDone = m.taskState === "done";
               const isTaskError = m.taskState !== undefined && !isPending && !isDone;
@@ -514,7 +580,8 @@ export function EmailListPane(props: EmailListPaneProps) {
                   ref={(node) => props.registerRowRef(m.id, node)}
                   role="button"
                   tabIndex={0}
-                  className={`mail-item${isSelected ? " sel" : ""}${m.unread ? " unread" : ""}`}
+                  className={`mail-item${isOpen ? " sel" : ""}${m.unread ? " unread" : ""}`}
+                  aria-label={`${isBulkSelected ? "Selected. " : ""}${m.subject}`}
                   onClick={() => props.onSelect(m.id)}
                   onMouseEnter={() => {
                     props.onRowHover(m.id);
@@ -533,6 +600,35 @@ export function EmailListPane(props: EmailListPaneProps) {
                     }
                   }}
                 >
+                  {props.selectionEnabled && (
+                    <button
+                      type="button"
+                      aria-label={`${isBulkSelected ? "Deselect" : "Select"} email: ${m.subject}`}
+                      aria-pressed={isBulkSelected}
+                      title={`${isBulkSelected ? "Deselect" : "Select"} this email`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        props.onToggleSelected(m.id);
+                      }}
+                      disabled={props.bulkActionLoading}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        width: 22,
+                        height: 22,
+                        marginTop: -1,
+                        flexShrink: 0,
+                        border: 0,
+                        borderRadius: "var(--rad-sm)",
+                        background: isBulkSelected ? "var(--wb-accent-12)" : "transparent",
+                        color: isBulkSelected ? "var(--wb-accent)" : "var(--t4)",
+                        cursor: props.bulkActionLoading ? "default" : "pointer",
+                      }}
+                    >
+                      {isBulkSelected ? <CheckSquare size={14} /> : <Square size={14} />}
+                    </button>
+                  )}
                   <span className={`mail-dot${m.unread ? "" : " read"}`} />
                   <div className="mail-main">
                     <div className="mail-row1">

@@ -40,6 +40,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { labelDotColor } from "@/lib/email-inbox-helpers";
 import { htmlToPlainText, parseMailtoLink, plainTextToHtml } from "@/lib/email-format";
 import { sanitizeEmailHtmlForDisplay } from "@/lib/email-html";
+import { MAX_BULK_EMAIL_TARGETS } from "@/lib/email-bulk-actions";
 import { DEFAULT_SIGNATURE, loadSignature, saveSignature } from "@/lib/email-signature";
 import { cn } from "@/lib/utils";
 import { FolderMenu } from "@/components/email/folder-menu";
@@ -71,7 +72,13 @@ interface FullMessage extends InboxMessage {
   body: string;
   messageId?: string; // raw Message-ID header (for inReplyTo / references)
   cc?: string;
-  attachments: Array<{ attachmentId: string; filename: string; mimeType: string; size: number }>;
+  attachments: Array<{
+    attachmentId: string;
+    filename: string;
+    mimeType: string;
+    size: number;
+    contentId?: string;
+  }>;
 }
 
 interface GmailLabel {
@@ -116,8 +123,9 @@ interface EmailActionTarget {
 
 interface UndoState {
   label: string;
-  target: EmailActionTarget;
+  targets: EmailActionTarget[];
   action: EmailActionName;
+  bulk?: boolean;
   addLabelIds?: string[];
   removeLabelIds?: string[];
 }
@@ -156,6 +164,13 @@ const GMAIL_FOLDERS: { value: GmailFolder; label: string; icon: typeof Inbox }[]
   { value: "important", label: "Important", icon: ShieldAlert },
   { value: "trash", label: "Trash", icon: Trash2 },
 ];
+const GMAIL_CATEGORY_LABELS: Record<GmailTab, string> = {
+  all: "Inbox",
+  primary: "Primary",
+  social: "Social",
+  promotions: "Promotions",
+  updates: "Updates",
+};
 
 const SEND_DELAY_SECONDS = 60;
 const OUTBOX_POLL_MS = 1_000;
@@ -967,7 +982,9 @@ export function EmailInbox() {
   const [error, setError] = useState<string | null>(null);
   const [requiresGoogleReconnect, setRequiresGoogleReconnect] = useState(false);
   const [reconnectingGoogle, setReconnectingGoogle] = useState(false);
-  const [activeTab, setActiveTab] = useState<GmailTab>("all");
+  // Gmail's main Inbox is its Primary category; keep the merged All view as an
+  // explicit choice instead of flattening Updates/Promotions into the default.
+  const [activeTab, setActiveTab] = useState<GmailTab>("primary");
   const [activeFolder, setActiveFolder] = useState<GmailFolder>("inbox");
   const [activeLabelId, setActiveLabelId] = useState<string | null>(null);
   const [suppressedMessageIds, setSuppressedMessageIds] = useState<string[]>([]);
@@ -999,6 +1016,8 @@ export function EmailInbox() {
   >({});
   const [undoState, setUndoState] = useState<UndoState | null>(null);
   const [undoLoading, setUndoLoading] = useState(false);
+  const [selectedEmailIds, setSelectedEmailIds] = useState<string[]>([]);
+  const [bulkActionLoading, setBulkActionLoading] = useState(false);
 
   // Expanded message
   const [expandedThreadId, setExpandedThreadId] = useState<string | null>(null);
@@ -1806,6 +1825,7 @@ export function EmailInbox() {
   function handleFolderChange(folder: GmailFolder) {
     setActiveFolder(folder);
     setActiveLabelId(null);
+    setSelectedEmailIds([]);
     resetExpandedThread();
     setMode("idle");
     setSearchQuery("");
@@ -1815,6 +1835,7 @@ export function EmailInbox() {
 
   function handleLabelChange(labelId: string) {
     setActiveLabelId(labelId);
+    setSelectedEmailIds([]);
     resetExpandedThread();
     setMode("idle");
     setSearchQuery("");
@@ -1824,6 +1845,7 @@ export function EmailInbox() {
 
   function handleCategoryChange(category: GmailTab) {
     setActiveTab(category);
+    setSelectedEmailIds([]);
     resetExpandedThread();
     setMode("idle");
     setNextPageToken(undefined);
@@ -1831,6 +1853,7 @@ export function EmailInbox() {
 
   function handleSearch(e: React.FormEvent) {
     e.preventDefault();
+    setSelectedEmailIds([]);
     setSearchQuery(searchInput);
     setSearchFocused(false);
   }
@@ -2025,28 +2048,78 @@ export function EmailInbox() {
 
     setUndoLoading(true);
     try {
-      const res = await fetch("/api/email/actions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: undoState.action,
-          messageId: undoState.target.messageId,
-          threadId: undoState.target.threadId,
-          targetType: undoState.target.scope,
-          addLabelIds: undoState.addLabelIds,
-          removeLabelIds: undoState.removeLabelIds,
-        }),
-      });
-
-      if (!res.ok) {
+      if (undoState.bulk) {
+        const res = await fetch("/api/email/actions/bulk", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: undoState.action,
+            targets: undoState.targets,
+          }),
+        });
         const data = await res.json().catch(() => null);
-        setError(data?.error ?? "Failed to undo email action");
-        return;
+
+        if (!res.ok) {
+          setRequiresGoogleReconnect(data?.code === "GOOGLE_REAUTH_REQUIRED");
+          setError(data?.error ?? "Failed to undo email action");
+          return;
+        }
+
+        const succeededThreadIds = new Set<string>(data?.succeededThreadIds ?? []);
+        const restoredTargets = undoState.targets.filter((target) =>
+          succeededThreadIds.has(target.threadId)
+        );
+        const failedTargets = undoState.targets.filter(
+          (target) => !succeededThreadIds.has(target.threadId)
+        );
+
+        restoredTargets.forEach(restoreTargetToCurrentView);
+        if (failedTargets.length > 0) {
+          setUndoState({
+            ...undoState,
+            label: `${failedTargets.length} email${failedTargets.length === 1 ? "" : "s"} still need restoring`,
+            targets: failedTargets,
+          });
+          setRequiresGoogleReconnect(data?.code === "GOOGLE_REAUTH_REQUIRED");
+          setError(
+            `${failedTargets.length} email${failedTargets.length === 1 ? "" : "s"} could not be restored. Try Undo again.`
+          );
+        } else {
+          setUndoState(null);
+          setRequiresGoogleReconnect(false);
+          setError(null);
+        }
+      } else {
+        const target = undoState.targets[0];
+        if (!target) {
+          setUndoState(null);
+          return;
+        }
+
+        const res = await fetch("/api/email/actions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: undoState.action,
+            messageId: target.messageId,
+            threadId: target.threadId,
+            targetType: target.scope,
+            addLabelIds: undoState.addLabelIds,
+            removeLabelIds: undoState.removeLabelIds,
+          }),
+        });
+
+        if (!res.ok) {
+          const data = await res.json().catch(() => null);
+          setError(data?.error ?? "Failed to undo email action");
+          return;
+        }
+
+        restoreTargetToCurrentView(target);
+        setUndoState(null);
+        setError(null);
       }
 
-      restoreTargetToCurrentView(undoState.target);
-      setUndoState(null);
-      setError(null);
       await fetchInbox(activeFolder, activeTab, searchQuery, activeLabelId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to undo email action");
@@ -2159,7 +2232,7 @@ export function EmailInbox() {
       if (action === "archive") {
         setUndoState({
           label: `Archived "${target.subject}"`,
-          target,
+          targets: [target],
           action: "move",
           addLabelIds: ["INBOX"],
           removeLabelIds: [],
@@ -2167,13 +2240,13 @@ export function EmailInbox() {
       } else if (action === "trash") {
         setUndoState({
           label: `Moved "${target.subject}" to Trash`,
-          target,
+          targets: [target],
           action: "untrash",
         });
       } else if (isMove && moveLabelId && moveLabelId !== "INBOX") {
         setUndoState({
           label: `Moved "${target.subject}" to ${resolveLabelName(moveLabelId)}`,
-          target,
+          targets: [target],
           action: "move",
           addLabelIds: ["INBOX"],
           removeLabelIds: [moveLabelId],
@@ -3098,7 +3171,9 @@ export function EmailInbox() {
 
   const folderLabel = activeLabelId
     ? labels.find((label) => label.id === activeLabelId)?.name ?? "Label"
-    : GMAIL_FOLDERS.find((f) => f.value === activeFolder)?.label ?? "Inbox";
+    : activeFolder === "inbox"
+      ? GMAIL_CATEGORY_LABELS[activeTab]
+      : GMAIL_FOLDERS.find((f) => f.value === activeFolder)?.label ?? "Inbox";
   const expandedActionTarget = detailMessage
     ? buildActionTarget(
         {
@@ -3392,6 +3467,128 @@ export function EmailInbox() {
     if (msg) void handleExpand(msg);
   }
 
+  function handleToggleSelectedEmail(id: string) {
+    setSelectedEmailIds((current) =>
+      current.includes(id)
+        ? current.filter((selectedId) => selectedId !== id)
+        : [...current, id]
+    );
+  }
+
+  function handleToggleSelectAllVisible() {
+    const visibleIds = filteredMessages.map((message) => message.id);
+    const visibleIdSet = new Set(visibleIds);
+    const allVisibleSelected =
+      visibleIds.length > 0 && visibleIds.every((id) => selectedEmailIds.includes(id));
+
+    if (allVisibleSelected) {
+      setSelectedEmailIds((current) =>
+        current.filter((id) => !visibleIdSet.has(id))
+      );
+      return;
+    }
+
+    const nextVisibleIds = visibleIds.slice(0, MAX_BULK_EMAIL_TARGETS);
+    setSelectedEmailIds(nextVisibleIds);
+    if (visibleIds.length > MAX_BULK_EMAIL_TARGETS) {
+      setError(`Selected the first ${MAX_BULK_EMAIL_TARGETS} visible emails.`);
+    }
+  }
+
+  async function handleBulkTrash() {
+    if (bulkActionLoading || activeFolder === "trash") return;
+
+    const selectedIdSet = new Set(selectedEmailIds);
+    const targetsByThread = new Map<string, EmailActionTarget>();
+    for (const message of filteredMessages) {
+      if (!selectedIdSet.has(message.id) || targetsByThread.has(message.threadId)) continue;
+      targetsByThread.set(message.threadId, buildActionTarget(message, "thread"));
+    }
+    const targets = [...targetsByThread.values()];
+
+    if (targets.length === 0) return;
+    if (targets.length > MAX_BULK_EMAIL_TARGETS) {
+      setError(`Select no more than ${MAX_BULK_EMAIL_TARGETS} emails at a time.`);
+      return;
+    }
+
+    setBulkActionLoading(true);
+    try {
+      const res = await fetch("/api/email/actions/bulk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "trash", targets }),
+      });
+      const data = await res.json().catch(() => null);
+
+      if (!res.ok) {
+        setRequiresGoogleReconnect(data?.code === "GOOGLE_REAUTH_REQUIRED");
+        setError(data?.error ?? "Failed to move selected emails to Trash");
+        return;
+      }
+
+      const succeededThreadIds = new Set<string>(data?.succeededThreadIds ?? []);
+      const succeededTargets = targets.filter((target) =>
+        succeededThreadIds.has(target.threadId)
+      );
+      const failedTargets = targets.filter(
+        (target) => !succeededThreadIds.has(target.threadId)
+      );
+
+      if (succeededTargets.length === 0) {
+        setRequiresGoogleReconnect(data?.code === "GOOGLE_REAUTH_REQUIRED");
+        setError("The selected emails could not be moved to Trash. Please try again.");
+        return;
+      }
+
+      const fallbackMessage = filteredMessages.find(
+        (message) => !succeededThreadIds.has(message.threadId)
+      );
+
+      succeededTargets.forEach((target) => {
+        suppressTargetInCurrentView(target);
+        removeThreadFromCurrentView(target.threadId);
+      });
+
+      const failedThreadIds = new Set(failedTargets.map((target) => target.threadId));
+      setSelectedEmailIds(
+        filteredMessages
+          .filter((message) => failedThreadIds.has(message.threadId))
+          .map((message) => message.id)
+      );
+      setUndoState({
+        label: `Moved ${succeededTargets.length} email${succeededTargets.length === 1 ? "" : "s"} to Trash`,
+        targets: succeededTargets,
+        action: "untrash",
+        bulk: true,
+      });
+
+      if (failedTargets.length > 0) {
+        setRequiresGoogleReconnect(data?.code === "GOOGLE_REAUTH_REQUIRED");
+        setError(
+          `${failedTargets.length} email${failedTargets.length === 1 ? "" : "s"} could not be moved. They remain selected.`
+        );
+      } else {
+        setRequiresGoogleReconnect(false);
+        setError(null);
+      }
+
+      if (expandedThreadId && succeededThreadIds.has(expandedThreadId)) {
+        resetExpandedThread();
+        if (fallbackMessage) void handleExpand(fallbackMessage);
+      }
+
+      void fetchInbox(activeFolder, activeTab, searchQuery, activeLabelId, undefined, {
+        silent: true,
+      });
+    } catch (err) {
+      setRequiresGoogleReconnect(false);
+      setError(err instanceof Error ? err.message : "Failed to move selected emails to Trash");
+    } finally {
+      setBulkActionLoading(false);
+    }
+  }
+
   function handleRowHover(id: string) {
     const msg = messages.find((m) => m.id === id);
     if (!msg) return;
@@ -3414,6 +3611,7 @@ export function EmailInbox() {
   }
 
   function handleClearSearch() {
+    setSelectedEmailIds([]);
     setSearchInput("");
     setSearchQuery("");
   }
@@ -3442,6 +3640,12 @@ export function EmailInbox() {
       })),
     [filteredMessages, labelNameById, taskCreationState]
   );
+  const visibleSelectedEmailIds = selectedEmailIds.filter((id) =>
+    emailListRows.some((row) => row.id === id)
+  );
+  const allVisibleEmailsSelected =
+    emailListRows.length > 0 &&
+    emailListRows.every((row) => visibleSelectedEmailIds.includes(row.id));
 
   const emailListOutboxItems = useMemo(
     () =>
@@ -3490,7 +3694,10 @@ export function EmailInbox() {
       onSelectCategory={(category) => handleCategoryChange(category as GmailTab)}
       onClose={closeFolderMenu}
       activeListFilter={listFilter}
-      onSelectListFilter={setListFilter}
+      onSelectListFilter={(filter) => {
+        setSelectedEmailIds([]);
+        setListFilter(filter);
+      }}
       onRefresh={handleRefresh}
       refreshing={refreshing}
       onEditSignature={() => { setSignatureDraft(signature); setEditingSignature(true); }}
@@ -3725,7 +3932,12 @@ export function EmailInbox() {
       <div className="animate-pulse" style={{ height: 12, width: "90%", borderRadius: 4, background: "var(--fill-2)" }} />
     </div>
   ) : expandedMsg?.body && sanitizedExpandedBody ? (
-    <EmailBody body={expandedMsg.body} onLinkClick={handleExpandedBodyLinkClick} />
+    <EmailBody
+      body={expandedMsg.body}
+      messageId={expandedMsg.id}
+      attachments={expandedMsg.attachments}
+      onLinkClick={handleExpandedBodyLinkClick}
+    />
   ) : expandedMsg?.body ? (
     /* The body loaded but carried no prose (an image-only or all-markup send).
        Say so and point at the escape hatch rather than rendering an empty void —
@@ -4452,6 +4664,14 @@ export function EmailInbox() {
             messages={emailListRows}
             selectedId={expandedRowMessageId}
             onSelect={handleSelectRow}
+            selectionEnabled={activeFolder !== "trash"}
+            selectedIds={visibleSelectedEmailIds}
+            allVisibleSelected={allVisibleEmailsSelected}
+            onToggleSelected={handleToggleSelectedEmail}
+            onToggleSelectAll={handleToggleSelectAllVisible}
+            onClearSelection={() => setSelectedEmailIds([])}
+            onBulkTrash={handleBulkTrash}
+            bulkActionLoading={bulkActionLoading}
             onRowHover={handleRowHover}
             registerRowRef={registerMessageRowRef}
             registerScrollContainer={(node) => {

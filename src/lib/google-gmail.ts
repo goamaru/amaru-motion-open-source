@@ -2,6 +2,10 @@ import { google, gmail_v1 } from "googleapis";
 import { query } from "./db";
 import { htmlToPlainText } from "./email-format";
 import { type EmailAttachment } from "./email-attachments";
+import {
+  extractMessageAttachments,
+  type GmailMessageAttachment,
+} from "./gmail-message-parts";
 import { getSetting } from "./settings";
 import {
   createTtlCache,
@@ -339,7 +343,7 @@ export interface InboxMessage {
 
 export interface FullMessage extends InboxMessage {
   body: string;
-  attachments: Array<{ attachmentId: string; filename: string; mimeType: string; size: number }>;
+  attachments: GmailMessageAttachment[];
   /** Raw Message-ID header value, used for threading (In-Reply-To / References). */
   messageId?: string;
   /** Raw CC header value. */
@@ -435,20 +439,6 @@ function extractBody(payload: gmail_v1.Schema$MessagePart | undefined): string {
   return "";
 }
 
-function extractAttachments(
-  payload: gmail_v1.Schema$MessagePart | undefined
-): FullMessage["attachments"] {
-  if (!payload?.parts) return [];
-  return payload.parts
-    .filter((p) => p.filename && p.filename.length > 0 && p.body?.attachmentId)
-    .map((p) => ({
-      attachmentId: p.body!.attachmentId!,
-      filename: p.filename!,
-      mimeType: p.mimeType ?? "application/octet-stream",
-      size: p.body?.size ?? 0,
-    }));
-}
-
 /* ─── API functions ──────────────────────────────────── */
 
 /** Gmail category label mapping */
@@ -528,7 +518,7 @@ function buildFullMessage(msg: gmail_v1.Schema$Message): FullMessage {
     isStarred: labelIds.includes("STARRED"),
     labels: labelIds,
     body: extractBody(msg.payload),
-    attachments: extractAttachments(msg.payload),
+    attachments: extractMessageAttachments(msg.payload),
     messageId: getHeader(headers, "Message-ID") || undefined,
   };
 }
@@ -1065,7 +1055,7 @@ export async function getDraft(draftId: string): Promise<{
   subject: string;
   body: string;
   threadId: string;
-  attachments: Array<{ attachmentId: string; filename: string; mimeType: string; size: number }>;
+  attachments: GmailMessageAttachment[];
 }> {
   const gmail = await getGmailClient();
 
@@ -1084,7 +1074,7 @@ export async function getDraft(draftId: string): Promise<{
     subject: getHeader(headers, "Subject"),
     body: extractBody(res.data.message?.payload),
     threadId: res.data.message?.threadId ?? "",
-    attachments: extractAttachments(res.data.message?.payload),
+    attachments: extractMessageAttachments(res.data.message?.payload),
   };
 }
 
